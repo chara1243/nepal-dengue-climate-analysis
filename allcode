@@ -1,0 +1,502 @@
+
+
+
+import ee
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy import stats
+from google.colab import files
+import io
+import warnings
+warnings.filterwarnings('ignore')
+
+
+plt.rcParams.update({
+    'font.family': 'sans-serif',
+    'font.sans-serif': ['Arial', 'Helvetica'],
+    'axes.labelsize': 12,
+    'axes.titlesize': 12,
+    'xtick.labelsize': 11,
+    'ytick.labelsize': 11,
+    'legend.fontsize': 10,
+    'figure.dpi': 300,
+    'savefig.dpi': 300,
+})
+
+
+COLORS = {'Terai': '#D62728', 'Hill': '#2CA02C', 'Himalayan': '#1F77B4', 'Historical': '#9467BD'}
+
+print("\n" + "="*70)
+print("REGIONAL CLASSIFICATION")
+print("="*70)
+
+Terai = ['JHAPA','MORANG','SUNSARI','SAPTARI','SIRAHA','DHANUSA','MAHOTTARI','SARLAHI',
+         'RAUTAHAT','BARA','PARSA','CHITAWAN','NAWALPARASI EAST','NAWALPARASI WEST',
+         'RUPANDEHI','KAPILBASTU','DANG','BANKE','BARDIYA','KAILALI','KANCHANPUR']
+
+Hill = ['UDAYAPUR','MAKWANPUR','GORKHA','LAMJUNG','TANAHU','SYANGJA','KASKI','PARBAT',
+        'BAGLUNG','MYAGDI','PALPA','GULMI','ARGHAKHANCHI','PYUTHAN','ROLPA','RUKUM EAST',
+        'RUKUM WEST','SALYAN','JAJARKOT','DAILEKH','SURKHET','DOLAKHA','RAMECHHAP',
+        'SINDHULI','KATHMANDU','LALITPUR','BHAKTAPUR','NUWAKOT','KAVREPALANCHOK',
+        'SINDHUPALCHOK','DHADING','OKHALDHUNGA','KHOTANG','BHOJPUR','DHANKUTA',
+        'TERHATHUM','PANCHTHAR','ILAM']
+
+Himalayan = ['TAPLEJUNG','SANKHUWASABHA','SOLUKHUMBU','RASUWA','MANANG','MUSTANG',
+             'DOLPA','MUGU','HUMLA','JUMLA','KALIKOT','BAJURA','BAJHANG','DARCHULA',
+             'ACHHAM','DOTI','BAITADI','DADELDHURA']
+
+def get_region(district):
+    if pd.isna(district):
+        return 'Unknown'
+    d = str(district).upper().strip()
+    if d in [t.upper() for t in Terai]:
+        return 'Terai'
+    elif d in [h.upper() for h in Hill]:
+        return 'Hill'
+    elif d in [m.upper() for m in Himalayan]:
+        return 'Himalayan'
+    else:
+        return 'Unknown'
+
+uploaded = files.upload()
+
+
+df_annual = pd.read_csv('dennepall.csv')
+
+
+df_2022 = pd.read_csv('2022dennep.csv')
+df_2023 = pd.read_csv('2023dennep.csv')
+df_2024 = pd.read_csv('2024dennep.csv')
+df_2025 = pd.read_csv('2025dennep.csv')
+
+for df, year in [(df_2022, 2022), (df_2023, 2023), (df_2024, 2024), (df_2025, 2025)]:
+    df['Year'] = year
+    df.columns = df.columns.str.upper().str.strip()
+    if 'DISTRICT' in df.columns:
+        df.rename(columns={'DISTRICT': 'District'}, inplace=True)
+    if 'PROVINCE' in df.columns:
+        df.rename(columns={'PROVINCE': 'Province'}, inplace=True)
+    for col in df.columns:
+        if 'TOTAL' in col or 'GRAND' in col:
+            df.rename(columns={col: 'Total_Cases'}, inplace=True)
+    # Add region
+    df['Region'] = df['District'].apply(get_region)
+
+
+df_detailed = pd.concat([df_2022, df_2023, df_2024, df_2025], ignore_index=True)
+df_detailed = df_detailed.dropna(subset=['District'])
+df_detailed['District'] = df_detailed['District'].astype(str).str.strip()
+
+nepal = ee.FeatureCollection("FAO/GAUL/2015/level0").filter(ee.Filter.eq('ADM0_NAME', 'Nepal'))
+
+def extract_era5_monthly(start_year=2004, end_year=2025):
+    """
+    Extract monthly mean temperature from ERA5-Land for Nepal
+    """
+    print(f"Extracting ERA5-Land monthly data for {start_year}-{end_year}...")
+
+    # ERA5-Land daily aggregate
+    era5 = ee.ImageCollection("ECMWF/ERA5_LAND/DAILY_AGGR")
+
+    results = []
+
+    for year in range(start_year, end_year + 1):
+        print(f"  Processing {year}...")
+
+        for month in range(1, 13):
+            # Date range
+            start_date = ee.Date(f"{year}-{month:02d}-01")
+            if month == 12:
+                end_date = ee.Date(f"{year+1}-01-01")
+            else:
+                end_date = ee.Date(f"{year}-{month+1:02d}-01")
+
+            # Filter and select temperature band
+            monthly_temp = era5.filterDate(start_date, end_date) \
+                               .select('temperature_2m') \
+                               .mean()
+
+            
+            monthly_temp_c = monthly_temp.subtract(273.15).clip(nepal)
+
+          
+            national_mean = monthly_temp_c.reduceRegion(
+                reducer=ee.Reducer.mean(),
+                geometry=nepal,
+                scale=10000,
+                maxPixels=1e9
+            ).get('temperature_2m')
+
+          
+            results.append({
+                'Year': year,
+                'Month': month,
+                'Mean_Temp_C': national_mean.getInfo()
+            })
+
+    return pd.DataFrame(results)
+
+df_temp_monthly = extract_era5_monthly(2004, 2025)
+
+
+df_temp_annual = df_temp_monthly.groupby('Year')['Mean_Temp_C'].mean().reset_index()
+df_temp_annual['Temp_Anomaly'] = df_temp_annual['Mean_Temp_C'] - df_temp_annual[df_temp_annual['Year'] <= 2015]['Mean_Temp_C'].mean()
+
+
+df_annual_merged = df_annual.merge(df_temp_annual, on='Year')
+
+def get_regional_temp(region, year, month=None):
+    """Calculate regional temperature based on national mean and elevation lapse rate"""
+    national_temp = df_temp_annual[df_temp_annual['Year'] == year]['Mean_Temp_C'].values[0]
+
+
+    if region == 'Terai':
+        return national_temp + 5.0  # ~500m lower than national average
+    elif region == 'Hill':
+        return national_temp  # Near national average (~1400m)
+    elif region == 'Himalayan':
+        return national_temp - 8.0  # ~1200m higher than national average
+    else:
+        return national_temp
+
+# Add temperature to detailed data
+df_detailed['Mean_Temp_C'] = df_detailed.apply(
+    lambda x: get_regional_temp(x['Region'], x['YEAR']), axis=1
+)
+
+
+fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+
+# Plot 1: National dengue trend
+ax1 = axes[0, 0]
+ax1.fill_between(df_annual['Year'], df_annual['Number of Cases'], alpha=0.3, color='steelblue')
+ax1.plot(df_annual['Year'], df_annual['Number of Cases'], marker='o', linewidth=2.5,
+         markersize=8, color='darkblue', label='Dengue Cases')
+
+ax1.axvspan(2004, 2015, alpha=0.1, color='green', label='Emergence (2004-2015)')
+ax1.axvspan(2016, 2021, alpha=0.1, color='orange', label='Expansion (2016-2021)')
+ax1.axvspan(2022, 2025, alpha=0.2, color='red', label='Epidemic (2022-2025)')
+
+ax1.set_xlabel('Year', fontsize=12)
+ax1.set_ylabel('Annual Dengue Cases', fontsize=12)
+ax1.set_title('A. National Dengue Trends (2004-2025)', fontsize=13, fontweight='bold')
+ax1.legend(loc='upper left', fontsize=9)
+ax1.set_xticks(range(2004, 2026, 3))
+
+peak_years = df_annual.nlargest(3, 'Number of Cases')
+for _, row in peak_years.iterrows():
+    ax1.annotate(f"{int(row['Year'])}\n{int(row['Number of Cases']):,}",
+                xy=(row['Year'], row['Number of Cases']),
+                xytext=(10, 20), textcoords='offset points',
+                bbox=dict(boxstyle='round,pad=0.3', facecolor='yellow', alpha=0.8),
+                arrowprops=dict(arrowstyle='->', connectionstyle='arc3,rad=0.1'),
+                fontsize=9)
+# Plot 2: Temperature trends (ERA5)
+ax2 = axes[0, 1]
+ax2.plot(df_temp_annual['Year'], df_temp_annual['Mean_Temp_C'], marker='o',
+         linewidth=2.5, color='darkred', label='Mean Temperature')
+ax2.fill_between(df_temp_annual['Year'], df_temp_annual['Mean_Temp_C'],
+                  alpha=0.2, color='darkred')
+
+# Add trend line
+z = np.polyfit(df_temp_annual['Year'], df_temp_annual['Mean_Temp_C'], 1)
+p = np.poly1d(z)
+ax2.plot(df_temp_annual['Year'], p(df_temp_annual['Year']), "--", color='black',
+         alpha=0.8, label=f'Trend: +{z[0]*10:.2f}°C/decade')
+
+ax2.set_xlabel('Year', fontsize=12)
+ax2.set_ylabel('Mean Annual Temperature (°C)', fontsize=12)
+ax2.set_title('B. National Temperature Trend (ERA5-Land)', fontsize=13, fontweight='bold')
+ax2.legend()
+ax2.set_xticks(range(2004, 2026, 4))
+
+# Plot 3: Regional dengue distribution
+ax3 = axes[1, 0]
+regional_yearly = df_detailed.groupby(['YEAR', 'Region'])['Total_Cases'].sum().reset_index()
+regional_pivot = regional_yearly.pivot(index='YEAR', columns='Region', values='Total_Cases').fillna(0)
+
+colors_reg = {'Terai': '#d73027', 'Hill': '#fc8d59', 'Himalayan': '#4575b4'}
+bottom = np.zeros(len(regional_pivot))
+
+for region in ['Himalayan', 'Hill', 'Terai']:
+    if region in regional_pivot.columns:
+        ax3.bar(regional_pivot.index, regional_pivot[region], bottom=bottom,
+                label=region, color=colors_reg[region], alpha=0.85, edgecolor='white')
+        bottom += regional_pivot[region].values
+
+ax3.set_xlabel('Year', fontsize=12)
+ax3.set_ylabel('Annual Dengue Cases', fontsize=12)
+ax3.set_title('C. Regional Dengue Distribution (2022-2025)', fontsize=13, fontweight='bold')
+ax3.legend()
+ax3.set_xticks([2022, 2023, 2024, 2025])
+
+# Plot 4: Temperature-Dengue correlation
+ax4 = axes[1, 1]
+ax4.scatter(df_annual_merged['Mean_Temp_C'], df_annual_merged['Number of Cases'],
+            c=df_annual_merged['Year'], cmap='viridis', s=120, alpha=0.8, edgecolors='black')
+
+z = np.polyfit(df_annual_merged['Mean_Temp_C'], df_annual_merged['Number of Cases'], 1)
+p = np.poly1d(z)
+ax4.plot(df_annual_merged['Mean_Temp_C'].sort_values(),
+         p(df_annual_merged['Mean_Temp_C'].sort_values()),
+         "r--", alpha=0.8, linewidth=2)
+
+corr, p_val = stats.pearsonr(df_annual_merged['Mean_Temp_C'], df_annual_merged['Number of Cases'])
+ax4.text(0.05, 0.95, f'r = {corr:.3f}\np = {p_val:.4f}', transform=ax4.transAxes,
+         bbox=dict(boxstyle='round', facecolor='white', alpha=0.8), fontsize=11, verticalalignment='top')
+
+ax4.set_xlabel('Mean Annual Temperature (°C)', fontsize=12)
+ax4.set_ylabel('Annual Dengue Cases', fontsize=12)
+ax4.set_title('D. Temperature-Dengue Correlation', fontsize=13, fontweight='bold')
+
+plt.tight_layout()
+plt.savefig('objective1_longterm_trends.png', dpi=300, bbox_inches='tight')
+plt.show()
+files.download('objective1_longterm_trends.png')
+
+monthly_records = []
+month_cols_map = {
+    'JAN': 1, 'FEB': 2, 'MAR': 3, 'APR': 4, 'MAY': 5, 'JUN': 6,
+    'JUL': 7, 'AUG': 8, 'SEP': 9, 'OCT': 10, 'NOV': 11, 'DEC': 12
+}
+
+for _, row in df_detailed.iterrows():
+    year = row['YEAR']
+    district = row['District']
+    region = row['Region']
+
+    if region == 'Unknown':
+        continue
+
+    for col, month in month_cols_map.items():
+        possible_cols = [col, col + '*', col.lower(), col.title()]
+        for c in possible_cols:
+            if c in df_detailed.columns and pd.notna(row[c]):
+                try:
+                    cases = float(row[c])
+                    # Get temperature for this month
+                    month_temp = df_temp_monthly[(df_temp_monthly['Year'] == year) &
+                                                  (df_temp_monthly['Month'] == month)]['Mean_Temp_C']
+                    if len(month_temp) > 0:
+                        base_temp = month_temp.values[0]
+                        # Regional adjustment
+                        if region == 'Terai':
+                            temp = base_temp + 5
+                        elif region == 'Himalayan':
+                            temp = base_temp - 8
+                        else:
+                            temp = base_temp
+
+                        monthly_records.append({
+                            'Year': year, 'Month': month, 'District': district,
+                            'Region': region, 'Cases': cases, 'Mean_Temp_C': temp
+                        })
+                        break
+                except:
+                    continue
+
+df_monthly = pd.DataFrame(monthly_records)
+
+# Temperature bins analysis
+temp_bins = [0, 15, 18, 21, 24, 27, 30, 40]
+temp_labels = ['<15°C', '15-18°C', '18-21°C', '21-24°C', '24-27°C', '27-30°C', '>30°C']
+df_monthly['Temp_Bin'] = pd.cut(df_monthly['Mean_Temp_C'], bins=temp_bins, labels=temp_labels)
+
+fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+
+# Plot 1: Temperature bins vs cases
+ax1 = axes[0, 0]
+bin_analysis = df_monthly.groupby('Temp_Bin')['Cases'].agg(['mean', 'std', 'count']).reset_index()
+bin_analysis = bin_analysis[bin_analysis['count'] >= 10]
+
+ax1.bar(range(len(bin_analysis)), bin_analysis['mean'],
+        yerr=bin_analysis['std'], capsize=5, alpha=0.7, color='steelblue', edgecolor='black')
+ax1.set_xticks(range(len(bin_analysis)))
+ax1.set_xticklabels(bin_analysis['Temp_Bin'], rotation=45)
+ax1.set_xlabel('Temperature Range', fontsize=12)
+ax1.set_ylabel('Mean Monthly Dengue Cases', fontsize=12)
+ax1.set_title('A. Dengue Cases by Temperature Range', fontsize=13, fontweight='bold')
+ax1.axvline(x=2.5, color='red', linestyle='--', alpha=0.7, label='21°C threshold')
+ax1.legend()
+
+# Plot 2: Regional temperature-dengue curves
+ax2 = axes[0, 1]
+for region, color in colors_reg.items():
+    region_data = df_monthly[df_monthly['Region'] == region]
+    temp_cases = region_data.groupby('Temp_Bin')['Cases'].mean().reset_index()
+
+    positions = []
+    values = []
+    for i, label in enumerate(temp_labels):
+        val = temp_cases[temp_cases['Temp_Bin'] == label]['Cases']
+        if len(val) > 0:
+            positions.append(i)
+            values.append(val.values[0])
+
+    ax2.plot(positions, values, marker='o', linewidth=2.5, label=region,
+             color=color, markersize=8)
+
+ax2.set_xticks(range(len(temp_labels)))
+ax2.set_xticklabels(temp_labels, rotation=45)
+ax2.set_xlabel('Temperature Range', fontsize=12)
+ax2.set_ylabel('Mean Monthly Dengue Cases', fontsize=12)
+ax2.set_title('B. Regional Temperature-Dengue Curves', fontsize=13, fontweight='bold')
+ax2.legend()
+ax2.axvline(x=2.5, color='black', linestyle='--', alpha=0.5)
+
+# Plot 3: 21°C threshold analysis
+ax3 = axes[1, 0]
+threshold_results = []
+for region in ['Terai', 'Hill', 'Himalayan']:
+    region_data = df_monthly[df_monthly['Region'] == region]
+    below_21 = region_data[region_data['Mean_Temp_C'] < 21]['Cases'].mean()
+    above_21 = region_data[region_data['Mean_Temp_C'] >= 21]['Cases'].mean()
+    fold_increase = above_21 / below_21 if below_21 > 0 else 0
+
+    below_cases = region_data[region_data['Mean_Temp_C'] < 21]['Cases']
+    above_cases = region_data[region_data['Mean_Temp_C'] >= 21]['Cases']
+    t_stat, p_val = stats.ttest_ind(above_cases, below_cases)
+
+    threshold_results.append({
+        'Region': region, 'Fold_Increase': fold_increase, 'P_Value': p_val
+    })
+
+thresh_df = pd.DataFrame(threshold_results)
+x_pos = np.arange(len(thresh_df))
+bars = ax3.bar(x_pos, thresh_df['Fold_Increase'],
+               color=[colors_reg[r] for r in thresh_df['Region']], alpha=0.8, edgecolor='black')
+ax3.set_xticks(x_pos)
+ax3.set_xticklabels(thresh_df['Region'])
+ax3.set_ylabel('Fold Increase (Above/Below 21°C)', fontsize=12)
+ax3.set_title('C. Transmission Increase Above 21°C', fontsize=13, fontweight='bold')
+ax3.axhline(y=1, color='black', linestyle='--', alpha=0.5)
+
+for bar, fold in zip(bars, thresh_df['Fold_Increase']):
+    height = bar.get_height()
+    ax3.text(bar.get_x() + bar.get_width()/2., height + 0.1,
+             f'{fold:.1f}x', ha='center', va='bottom', fontsize=11, fontweight='bold')
+
+# Plot 4: Optimal temperature estimation
+ax4 = axes[1, 1]
+optimal_temps = {}
+
+for region, color in colors_reg.items():
+    region_data = df_monthly[(df_monthly['Region'] == region) & (df_monthly['Cases'] > 0)]
+
+    if len(region_data) > 20:
+        x = region_data['Mean_Temp_C'].values
+        y = region_data['Cases'].values
+
+        # Quadratic fit
+        try:
+            coeffs = np.polyfit(x, y, 2)
+            a, b, c = coeffs
+            optimal_temp = -b / (2 * a) if a != 0 else np.nan
+            optimal_temps[region] = optimal_temp
+
+            x_line = np.linspace(x.min(), x.max(), 100)
+            p = np.poly1d(coeffs)
+            ax4.plot(x_line, p(x_line), '--', color=color, alpha=0.7, linewidth=2, label=f'{region}: {optimal_temp:.1f}°C')
+            ax4.scatter(x, y, alpha=0.2, s=10, color=color)
+        except:
+            pass
+
+ax4.set_xlabel('Mean Monthly Temperature (°C)', fontsize=12)
+ax4.set_ylabel('Monthly Dengue Cases', fontsize=12)
+ax4.set_title('D. Non-linear Temperature-Dengue Fit', fontsize=13, fontweight='bold')
+ax4.legend()
+
+
+df_detailed['Elevation_m'] = df_detailed['District'].map(elevation_data)
+district_totals = df_detailed.groupby(['District', 'Region', 'Elevation_m'])['Total_Cases'].sum().reset_index()
+
+fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+
+# Plot 1: Elevation vs Cases
+ax1 = axes[0, 0]
+for region, color in colors_reg.items():
+    region_data = district_totals[district_totals['Region'] == region]
+    ax1.scatter(region_data['Elevation_m'], region_data['Total_Cases'],
+               alpha=0.7, s=80, label=region, color=color, edgecolors='black')
+
+z = np.polyfit(district_totals['Elevation_m'], district_totals['Total_Cases'], 1)
+p = np.poly1d(z)
+ax1.plot(district_totals['Elevation_m'].sort_values(), p(district_totals['Elevation_m'].sort_values()),
+         "k--", alpha=0.5)
+
+elev_corr, elev_p = stats.pearsonr(district_totals['Elevation_m'], district_totals['Total_Cases'])
+ax1.text(0.05, 0.95, f'r = {elev_corr:.3f}\np = {elev_p:.4f}', transform=ax1.transAxes,
+         bbox=dict(boxstyle='round', facecolor='white', alpha=0.8), fontsize=10)
+
+ax1.set_xlabel('Elevation (m)', fontsize=12)
+ax1.set_ylabel('Total Dengue Cases (2022-2025)', fontsize=12)
+ax1.set_title('A. Dengue Cases vs Elevation', fontsize=13, fontweight='bold')
+ax1.legend()
+
+# Plot 2: Expansion over time
+ax2 = axes[0, 1]
+expansion_data = df_detailed[df_detailed['Total_Cases'] > 0].groupby(['YEAR', 'Region'])['District'].nunique().reset_index()
+expansion_pivot = expansion_data.pivot(index='YEAR', columns='Region', values='District').fillna(0)
+
+bottom = np.zeros(len(expansion_pivot))
+for region in ['Himalayan', 'Hill', 'Terai']:
+    if region in expansion_pivot.columns:
+        ax2.bar(expansion_pivot.index, expansion_pivot[region], bottom=bottom,
+                label=region, color=colors_reg[region], alpha=0.85)
+        bottom += expansion_pivot[region].values
+
+ax2.set_xlabel('Year', fontsize=12)
+ax2.set_ylabel('Districts with Dengue', fontsize=12)
+ax2.set_title('B. Geographic Expansion', fontsize=13, fontweight='bold')
+ax2.legend()
+
+# Plot 3: Elevation distribution over time
+ax3 = axes[1, 0]
+elev_bins = [0, 500, 1000, 1500, 2000, 2500, 3000, 4000]
+elev_labels = ['<500m', '500-1000m', '1000-1500m', '1500-2000m', '2000-2500m', '2500-3000m', '>3000m']
+df_detailed['Elev_Bin'] = pd.cut(df_detailed['Elevation_m'], bins=elev_bins, labels=elev_labels)
+
+elev_time = df_detailed.groupby(['YEAR', 'Elev_Bin'])['Total_Cases'].sum().reset_index()
+elev_pivot = elev_time.pivot(index='YEAR', columns='Elev_Bin', values='Total_Cases').fillna(0)
+
+ax3.stackplot(elev_pivot.index, *[elev_pivot[col] for col in elev_pivot.columns],
+              labels=elev_pivot.columns, alpha=0.8)
+ax3.set_xlabel('Year', fontsize=12)
+ax3.set_ylabel('Dengue Cases', fontsize=12)
+ax3.set_title('C. Expansion Across Elevation Zones', fontsize=13, fontweight='bold')
+ax3.legend(loc='upper left', fontsize=9)
+
+# Plot 4: Regional penetration
+ax4 = axes[1, 1]
+region_stats = []
+for region in ['Terai', 'Hill', 'Himalayan']:
+    total_districts = len([d for d in df_detailed['District'].unique() if get_region(d) == region])
+    affected = district_totals[(district_totals['Region'] == region) & (district_totals['Total_Cases'] > 0)]
+    affected_count = len(affected)
+    total_cases = affected['Total_Cases'].sum()
+    region_stats.append({
+        'Region': region, 'Total': total_districts, 'Affected': affected_count,
+        'Percent': (affected_count/total_districts)*100, 'Cases': total_cases
+    })
+
+region_stats_df = pd.DataFrame(region_stats)
+x_pos = np.arange(len(region_stats_df))
+bars = ax4.bar(x_pos, region_stats_df['Percent'], color=[colors_reg[r] for r in region_stats_df['Region']],
+               alpha=0.8, edgecolor='black')
+
+ax4.set_xticks(x_pos)
+ax4.set_xticklabels(region_stats_df['Region'])
+ax4.set_ylabel('% Districts Affected', fontsize=12)
+ax4.set_title('D. Regional Penetration (2022-2025)', fontsize=13, fontweight='bold')
+
+for bar, pct in zip(bars, region_stats_df['Percent']):
+    height = bar.get_height()
+    ax4.text(bar.get_x() + bar.get_width()/2., height + 1,
+             f'{pct:.1f}%', ha='center', va='bottom', fontsize=11, fontweight='bold')
+
+plt.tight_layout()
+
+
+
